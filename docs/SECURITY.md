@@ -95,8 +95,13 @@ file/process count limits.
   outside the model.
 - **No per-token rate limiting.** Brute force is infeasible against a strong token; HTTP
   connection caps and timeouts bound slow-client abuse. A weak `CTHUN_TOKEN` is the operator's risk.
-- **Dependency trust.** `pkg/http`, `std`, and the Blood compiler are part of the TCB and not
-  audited here; HTTP framing/smuggling edge cases are delegated to `pkg/http`.
+- **Dependency and build trust.** `pkg/http`, `std`, and the Blood compiler are part of the TCB
+  and not audited here; HTTP framing/smuggling edge cases are delegated to `pkg/http`. The
+  `dist/cthun-linux-*` static binaries are prebuilt with `scripts/build-linux.sh` (Blood + Zig)
+  and checked into the repo for the `FROM scratch` image; rebuild them yourself if you do not
+  trust checked-in binaries. The GHCR workflow uses third-party actions pinned by version tag
+  (`actions/checkout@v4`, `docker/setup-buildx-action@v3`, `docker/login-action@v3`,
+  `docker/build-push-action@v6`), which is a CI supply-chain trust point.
 - **Volatile state.** Nothing persists across restarts; VFS is not a host filesystem and cannot
   read or write host files.
 - **Not a ring-0 OS.** No drivers, interrupts, virtual memory or real preemption; processes are a
