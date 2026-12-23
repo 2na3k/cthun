@@ -1,0 +1,147 @@
+namespace cthun
+
+const TEST_TOKEN: str = "secret-token-1234567890"
+
+fn body_text(res: http.Response) -> str {
+    std.bytes.to_str(res.body.as_bytes()) ?? ""
+}
+
+fn auth_headers() -> str {
+    "Authorization: Bearer ${TEST_TOKEN}\r\nContent-Type: application/json"
+}
+
+test "public routes serve screen html, health and protocol manifest" {
+    let store = std.sync.Shared.new_mutex<OsState>(os_state_new(0u64))
+    provide { std.sys.Clock.Fixed, CthunApp(move store, TEST_TOKEN) } {
+        let root: http.Response = http.call(.Get, "/")
+        assert root.status == 200u16
+        assert body_text(root).contains("cthun")
+        assert root.headers.contains("Content-Security-Policy")
+        assert root.headers.contains("X-Content-Type-Options: nosniff")
+
+        let health: http.Response = http.call(.Get, "/healthz")
+        assert health.status == 200u16
+        assert body_text(health).contains("\"ok\":true")
+
+        let manifest: http.Response = http.call(.Get, "/api/protocol")
+        assert manifest.status == 200u16
+        let text: str = body_text(manifest)
+        assert text.contains("cthun-agent/1")
+        assert text.contains("term.exec")
+        assert text.contains("fs.write")
+
+        let missing: http.Response = http.call(.Get, "/nope")
+        assert missing.status == 404u16
+        assert missing.headers.contains("X-Content-Type-Options: nosniff")
+    }
+}
+
+test "screen and agent endpoints require a valid bearer token" {
+    let store = std.sync.Shared.new_mutex<OsState>(os_state_new(0u64))
+    provide { std.sys.Clock.Fixed, CthunApp(move store, TEST_TOKEN) } {
+        let no_auth: http.Response = http.call(.Get, "/api/screen")
+        assert no_auth.status == 401u16
+        assert no_auth.headers.contains("WWW-Authenticate: Bearer")
+        let wrong: http.Response = http.call(.Get, "/api/screen", "Authorization: Bearer wrong")
+        assert wrong.status == 401u16
+        let empty: http.Response = http.call(.Get, "/api/screen", "Authorization: Bearer ")
+        assert empty.status == 401u16
+        let ok: http.Response = http.call(.Get, "/api/screen", "Authorization: Bearer ${TEST_TOKEN}")
+        assert ok.status == 200u16
+        assert body_text(ok).contains("\"width\":80")
+        assert body_text(ok).contains("\"height\":24")
+
+        let agent_no_auth: http.Response = http.call(.Post, "/api/agent", "Content-Type: application/json", r###"{"method":"sys.info"}"###)
+        assert agent_no_auth.status == 401u16
+        let agent_wrong: http.Response = http.call(.Post, "/api/agent", "Authorization: Bearer nope\r\nContent-Type: application/json", r###"{"method":"sys.info"}"###)
+        assert agent_wrong.status == 401u16
+    }
+}
+
+test "agent protocol runs terminal, vfs and process methods" {
+    let store = std.sync.Shared.new_mutex<OsState>(os_state_new(0u64))
+    provide { std.sys.Clock.Fixed, CthunApp(move store, TEST_TOKEN) } {
+        let info: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"sys.info"}"###)
+        assert info.status == 200u16
+        assert body_text(info).contains("\"os\":\"cthun\"")
+
+        let exec: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"term.exec","params":{"line":"write /home/t.txt hello world"}}"###)
+        assert exec.status == 200u16
+        assert body_text(exec).contains("wrote 11 bytes to /home/t.txt")
+
+        let read: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.read","params":{"path":"/home/t.txt"}}"###)
+        assert read.status == 200u16
+        assert body_text(read).contains("\"content\":\"hello world\"")
+
+        let write: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.write","params":{"path":"/home/api.txt","content":"from api"}}"###)
+        assert write.status == 200u16
+        let list: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.list","params":{"path":"/home"}}"###)
+        assert body_text(list).contains("api.txt")
+
+        let mkdir: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.mkdir","params":{"path":"/home/dir"}}"###)
+        assert mkdir.status == 200u16
+        let rm: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.remove","params":{"path":"/home/dir"}}"###)
+        assert rm.status == 200u16
+
+        let spawn: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"proc.spawn","params":{"name":"worker"}}"###)
+        assert spawn.status == 200u16
+        assert body_text(spawn).contains("\"pid\":3")
+        let procs: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"proc.list"}"###)
+        assert body_text(procs).contains("worker")
+        let kill: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"proc.kill","params":{"pid":3}}"###)
+        assert kill.status == 200u16
+        let kill_init: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"proc.kill","params":{"pid":1}}"###)
+        assert kill_init.status == 403u16
+
+        let term_read: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"term.read","params":{"limit":5}}"###)
+        assert term_read.status == 200u16
+        assert body_text(term_read).contains("cthun>")
+
+        let clear: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"screen.clear"}"###)
+        assert clear.status == 200u16
+        let screen: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"screen.read"}"###)
+        assert body_text(screen).contains("cthun>")
+    }
+}
+
+test "agent protocol rejects traversal, malformed json and unknown methods" {
+    let store = std.sync.Shared.new_mutex<OsState>(os_state_new(0u64))
+    provide { std.sys.Clock.Fixed, CthunApp(move store, TEST_TOKEN) } {
+        let traversal: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.read","params":{"path":"../../etc/passwd"}}"###)
+        assert traversal.status == 400u16
+        assert body_text(traversal).contains("bad_path")
+        let abs_traversal: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.read","params":{"path":"/../../etc/passwd"}}"###)
+        assert abs_traversal.status == 400u16
+        let backslash: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.read","params":{"path":"/home\\..\\etc"}}"###)
+        assert backslash.status == 400u16
+        let missing: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.read","params":{"path":"/nope"}}"###)
+        assert missing.status == 404u16
+        let protected: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.remove","params":{"path":"/etc"}}"###)
+        assert protected.status == 403u16
+
+        let bad_json: http.Response = http.call(.Post, "/api/agent", auth_headers(), "{bad")
+        assert bad_json.status == 400u16
+        assert body_text(bad_json).contains("malformed JSON")
+        let wrong_type: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"term.exec","params":{"line":123}}"###)
+        assert wrong_type.status == 400u16
+        let empty: http.Response = http.call(.Post, "/api/agent", auth_headers(), "")
+        assert empty.status == 400u16
+        let unknown: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"nope"}"###)
+        assert unknown.status == 404u16
+        assert body_text(unknown).contains("unknown_method")
+    }
+}
+
+test "screen output sanitizes control bytes from stored files" {
+    let store = std.sync.Shared.new_mutex<OsState>(os_state_new(0u64))
+    provide { std.sys.Clock.Fixed, CthunApp(move store, TEST_TOKEN) } {
+        let write: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"fs.write","params":{"path":"/home/evil.txt","content":"red \u001b[31m text"}}"###)
+        assert write.status == 200u16
+        let exec: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"term.exec","params":{"line":"cat /home/evil.txt"}}"###)
+        assert exec.status == 200u16
+        let screen: http.Response = http.call(.Post, "/api/agent", auth_headers(), r###"{"method":"screen.read"}"###)
+        let text: str = body_text(screen)
+        assert text.contains("?[31m")
+        assert !text.contains("\\u001b")
+    }
+}

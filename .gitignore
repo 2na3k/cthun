@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/cthun
+.e2e.log
+.attack.log
+.DS_Store
+

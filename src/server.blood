@@ -1,0 +1,486 @@
+/// HTTP surface: public screen + manifest, authenticated JSON agent protocol.
+namespace cthun
+
+pub const PROTOCOL_VERSION: str = "cthun-agent/1"
+pub const MAX_BODY_BYTES: u64 = 32768u64
+pub const DEFAULT_TERM_READ: u64 = 50u64
+
+@derive(std.Json)
+pub struct AgentParams {
+    pub line: str = "",
+    pub path: str = "",
+    pub content: str = "",
+    pub name: str = "",
+    pub pid: u64 = 0u64,
+    pub limit: u64 = 0u64,
+    pub sleep: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct AgentRequest {
+    pub method: str = "",
+    pub params: AgentParams = AgentParams {},
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool,
+    pub error: ErrorBody,
+}
+
+@derive(std.Json, Copy)
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+@derive(std.Json)
+pub struct HealthResponse {
+    pub ok: bool,
+    pub os: str,
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct ScreenResponse {
+    pub ok: bool,
+    pub width: u64,
+    pub height: u64,
+    pub title: str,
+    pub lines: Vec<str>,
+    pub uptime_ms: u64,
+    pub procs: u64,
+    pub files: u64,
+    pub cwd: str,
+}
+
+@derive(std.Json)
+pub struct TermExecResponse {
+    pub ok: bool,
+    pub output: str,
+}
+
+@derive(std.Json)
+pub struct TermReadResponse {
+    pub ok: bool,
+    pub lines: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct FsEntryView {
+    pub name: str,
+    pub path: str,
+    pub kind: str,
+    pub size: u64,
+}
+
+@derive(std.Json)
+pub struct FsListResponse {
+    pub ok: bool,
+    pub path: str,
+    pub entries: Vec<FsEntryView>,
+}
+
+@derive(std.Json)
+pub struct FsReadResponse {
+    pub ok: bool,
+    pub path: str,
+    pub content: str,
+    pub size: u64,
+}
+
+@derive(std.Json)
+pub struct FsWriteResponse {
+    pub ok: bool,
+    pub path: str,
+    pub size: u64,
+}
+
+@derive(std.Json)
+pub struct FsPathResponse {
+    pub ok: bool,
+    pub path: str,
+}
+
+@derive(std.Json)
+pub struct ProcView {
+    pub pid: u64,
+    pub name: str,
+    pub state: str,
+    pub ticks: u64,
+}
+
+@derive(std.Json)
+pub struct ProcListResponse {
+    pub ok: bool,
+    pub procs: Vec<ProcView>,
+}
+
+@derive(std.Json)
+pub struct ProcSpawnResponse {
+    pub ok: bool,
+    pub pid: u64,
+    pub name: str,
+}
+
+@derive(std.Json, Copy)
+pub struct ProcKillResponse {
+    pub ok: bool,
+    pub pid: u64,
+}
+
+@derive(std.Json)
+pub struct SysInfoResponse {
+    pub ok: bool,
+    pub os: str,
+    pub version: str,
+    pub lang: str,
+    pub uptime_ms: u64,
+    pub procs: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub commands: u64,
+    pub cwd: str,
+}
+
+@derive(std.Json)
+pub struct MethodDoc {
+    pub name: str,
+    pub params: str,
+    pub description: str,
+}
+
+@derive(std.Json)
+pub struct ProtocolResponse {
+    pub ok: bool,
+    pub protocol: str,
+    pub auth: str,
+    pub screen: str,
+    pub terminal: str,
+    pub methods: Vec<MethodDoc>,
+}
+
+fn method_doc(name: str, params: str, description: str) -> MethodDoc {
+    MethodDoc { name: name.clone(), params: params.clone(), description: description.clone() }
+}
+
+fn protocol_manifest() -> ProtocolResponse {
+    let methods: Vec<MethodDoc> = []
+    methods.push(method_doc("sys.info", "{}", "OS version, uptime, counts, cwd"))
+    methods.push(method_doc("screen.read", "{}", "Render the 80x24 ASCII screen grid"))
+    methods.push(method_doc("screen.clear", "{}", "Clear the terminal transcript"))
+    methods.push(method_doc("term.exec", "{\"line\": str}", "Run one line in the built-in shell/terminal"))
+    methods.push(method_doc("term.read", "{\"limit\"?: u64}", "Read recent terminal transcript lines"))
+    methods.push(method_doc("fs.list", "{\"path\"?: str}", "List a VFS directory"))
+    methods.push(method_doc("fs.read", "{\"path\": str}", "Read a VFS file"))
+    methods.push(method_doc("fs.write", "{\"path\": str, \"content\": str}", "Create or replace a VFS file"))
+    methods.push(method_doc("fs.mkdir", "{\"path\": str}", "Create a VFS directory"))
+    methods.push(method_doc("fs.remove", "{\"path\": str}", "Remove a VFS file or empty directory"))
+    methods.push(method_doc("proc.list", "{}", "List processes"))
+    methods.push(method_doc("proc.spawn", "{\"name\": str, \"sleep\"?: u64}", "Start a background process"))
+    methods.push(method_doc("proc.kill", "{\"pid\": u64}", "End a process with pid > 2"))
+    ProtocolResponse {
+        ok: true,
+        protocol: PROTOCOL_VERSION.clone(),
+        auth: "Authorization: Bearer <CTHUN_TOKEN> on every /api/* call except /api/protocol",
+        screen: "GET / (web UI) or GET /api/screen (JSON, auth)",
+        terminal: "POST /api/agent with method term.exec",
+        methods,
+    }
+}
+
+fn harden(move res: http.Response) -> http.Response {
+    res.with_added_header("X-Content-Type-Options", "nosniff")
+        .with_added_header("Referrer-Policy", "no-referrer")
+        .with_added_header("Cache-Control", "no-store")
+}
+
+fn html_response() -> http.Response {
+    let base: http.Response = http.Response.html(200u16, http.SafeHtml.raw_trusted(SCREEN_HTML.clone()))
+    harden(move base).with_added_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .with_added_header("X-Frame-Options", "DENY")
+}
+
+fn json_body<T: std.Json>(status: u16, value: T) -> http.Response {
+    harden(http.Response.json(status, value))
+}
+
+fn api_error(status: u16, code: str, message: str) -> http.Response {
+    let body = ErrorResponse {
+        ok: false,
+        error: ErrorBody { code: code.clone(), message: message.clone() },
+    }
+    json_body(status, body)
+}
+
+fn unauthorized() -> http.Response {
+    api_error(401u16, "unauthorized", "missing or invalid bearer token")
+        .with_added_header("WWW-Authenticate", "Bearer")
+}
+
+fn os_error_response(e: OsError) -> http.Response {
+    let status: u16 = match e {
+        .NotFound => 404u16,
+        .Protected => 403u16,
+        .TooBig => 413u16,
+        .Exists => 409u16,
+        .TooMany => 400u16,
+        _ => 400u16,
+    }
+    api_error(status, OsError.code(e), OsError.message(e))
+}
+
+fn constant_time_eq(a: str, b: str) -> bool {
+    let av: Vec<u8> = std.bytes.of_str(a)
+    let bv: Vec<u8> = std.bytes.of_str(b)
+    std.crypto.ct_eq(av.view_of(), bv.view_of())
+}
+
+fn authorized(req: http.Request, expected: str) -> bool {
+    match req.bearer() {
+        .Some(tok) => constant_time_eq(tok, expected),
+        .None => false,
+    }
+}
+
+fn uptime_ms(now_ns: u64, boot_ns: u64) -> u64 {
+    if now_ns >= boot_ns {
+        (now_ns - boot_ns) / 1_000_000u64
+    } else {
+        0u64
+    }
+}
+
+fn screen_json_locked(st: OsState, now_ns: u64) -> http.Response {
+    let rows: Vec<str> = render_screen(st)
+    json_body(200u16, ScreenResponse {
+        ok: true,
+        width: SCREEN_W,
+        height: SCREEN_H,
+        title: "${OS_NAME} ${OS_VERSION}",
+        lines: rows,
+        uptime_ms: uptime_ms(now_ns, st.boot_ns),
+        procs: st.procs.len(),
+        files: st.entries.len(),
+        cwd: st.cwd.clone(),
+    })
+}
+
+fn decode_agent(req: http.Request) -> Result<AgentRequest, str> {
+    let raw: [u8] = req.body_bytes()
+    if raw.len() == 0u64 {
+        return .Err("empty request body")
+    }
+    if raw.len() > MAX_BODY_BYTES {
+        return .Err("request body too large")
+    }
+    let text: str = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err("request body is not valid UTF-8"),
+    }
+    try {
+        let parsed: AgentRequest = std.json.decode<AgentRequest>(text)?
+        .Ok(parsed)
+    } catch {
+        std.json.Bad { .. } => .Err("malformed JSON request"),
+    }
+}
+
+// ---------- per-method operations (take the locked state, return a response) ----------
+
+fn op_fs_list(st: OsState, raw_path: str) -> Result<http.Response, OsError> {
+    let base: str = if raw_path.len() == 0u64 { "." } else { raw_path.clone() }
+    let path: str = normalize_path(st.cwd, base)?
+    let items: Vec<DirItem> = vfs_list(st, path)?
+    let views: Vec<FsEntryView> = []
+    for it in items {
+        let kind: str = if it.is_dir { "dir" } else { "file" }
+        views.push(FsEntryView { name: it.name.clone(), path: it.path.clone(), kind, size: it.size })
+    }
+    .Ok(json_body(200u16, FsListResponse { ok: true, path, entries: views }))
+}
+
+fn op_fs_read(st: OsState, raw_path: str) -> Result<http.Response, OsError> {
+    let path: str = normalize_path(st.cwd, raw_path)?
+    let content: str = vfs_read(st, path)?
+    let size: u64 = content.len()
+    .Ok(json_body(200u16, FsReadResponse { ok: true, path, content, size }))
+}
+
+fn op_fs_write(mut st: OsState, raw_path: str, content: str) -> Result<http.Response, OsError> {
+    let path: str = normalize_path(st.cwd, raw_path)?
+    let size: u64 = content.len()
+    vfs_write(mut st, path, content)?
+    .Ok(json_body(200u16, FsWriteResponse { ok: true, path, size }))
+}
+
+fn op_fs_mkdir(mut st: OsState, raw_path: str) -> Result<http.Response, OsError> {
+    let path: str = normalize_path(st.cwd, raw_path)?
+    vfs_mkdir(mut st, path)?
+    .Ok(json_body(200u16, FsPathResponse { ok: true, path }))
+}
+
+fn op_fs_remove(mut st: OsState, raw_path: str) -> Result<http.Response, OsError> {
+    let path: str = normalize_path(st.cwd, raw_path)?
+    vfs_remove(mut st, path)?
+    .Ok(json_body(200u16, FsPathResponse { ok: true, path }))
+}
+
+fn proc_views(st: OsState) -> Vec<ProcView> {
+    let views: Vec<ProcView> = []
+    for p in st.procs {
+        views.push(ProcView { pid: p.pid, name: p.name.clone(), state: p.state.clone(), ticks: p.ticks })
+    }
+    views
+}
+
+fn agent_dispatch_locked(mut st: OsState, parsed: AgentRequest, now_ns: u64) -> http.Response {
+    tick_os(mut st, now_ns)
+    let method: str = parsed.method.clone()
+    let p: AgentParams = parsed.params.clone()
+
+    if method == "sys.info" {
+        return json_body(200u16, SysInfoResponse {
+            ok: true,
+            os: OS_NAME.clone(),
+            version: OS_VERSION.clone(),
+            lang: "blood 0.0.19",
+            uptime_ms: uptime_ms(now_ns, st.boot_ns),
+            procs: st.procs.len(),
+            files: st.entries.len(),
+            bytes: vfs_total_bytes(st),
+            commands: st.commands,
+            cwd: st.cwd.clone(),
+        })
+    }
+    if method == "screen.read" {
+        return screen_json_locked(st, now_ns)
+    }
+    if method == "screen.clear" {
+        st.term.clear()
+        return json_body(200u16, OkResponse { ok: true })
+    }
+    if method == "term.exec" {
+        let output: str = term_exec(mut st, p.line, now_ns)
+        return json_body(200u16, TermExecResponse { ok: true, output })
+    }
+    if method == "term.read" {
+        let want: u64 = if p.limit == 0u64 { DEFAULT_TERM_READ } else { p.limit }
+        let lines: Vec<str> = term_read(st, want)
+        return json_body(200u16, TermReadResponse { ok: true, lines })
+    }
+    if method == "fs.list" {
+        return match op_fs_list(st, p.path) {
+            .Ok(r) => r,
+            .Err(e) => os_error_response(e),
+        }
+    }
+    if method == "fs.read" {
+        return match op_fs_read(st, p.path) {
+            .Ok(r) => r,
+            .Err(e) => os_error_response(e),
+        }
+    }
+    if method == "fs.write" {
+        return match op_fs_write(mut st, p.path, p.content) {
+            .Ok(r) => r,
+            .Err(e) => os_error_response(e),
+        }
+    }
+    if method == "fs.mkdir" {
+        return match op_fs_mkdir(mut st, p.path) {
+            .Ok(r) => r,
+            .Err(e) => os_error_response(e),
+        }
+    }
+    if method == "fs.remove" {
+        return match op_fs_remove(mut st, p.path) {
+            .Ok(r) => r,
+            .Err(e) => os_error_response(e),
+        }
+    }
+    if method == "proc.list" {
+        return json_body(200u16, ProcListResponse { ok: true, procs: proc_views(st) })
+    }
+    if method == "proc.spawn" {
+        if p.name.len() == 0u64 {
+            return api_error(400u16, "bad_name", "name is required")
+        }
+        return match proc_spawn(mut st, p.name, p.sleep, now_ns) {
+            .Err(e) => os_error_response(e),
+            .Ok(pid) => json_body(200u16, ProcSpawnResponse { ok: true, pid, name: p.name.clone() }),
+        }
+    }
+    if method == "proc.kill" {
+        if p.pid == 0u64 {
+            return api_error(400u16, "bad_input", "pid is required")
+        }
+        return match proc_kill(mut st, p.pid) {
+            .Err(e) => os_error_response(e),
+            .Ok(_) => json_body(200u16, ProcKillResponse { ok: true, pid: p.pid }),
+        }
+    }
+    api_error(404u16, "unknown_method", "unknown method (see GET /api/protocol)")
+}
+
+fn dispatch_agent(
+    store: std.sync.Shared<std.sync.Mutex<OsState>>,
+    parsed: AgentRequest,
+    now_ns: u64,
+) -> http.Response {
+    std.sync.Shared.with_mutex<OsState, http.Response>(store, |mut st: OsState| -> http.Response {
+        agent_dispatch_locked(mut st, parsed.clone(), now_ns)
+    })
+}
+
+// ---------- app layer ----------
+
+pub layer CthunApp(
+    move store: std.sync.Shared<std.sync.Mutex<OsState>>,
+    token: str,
+): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0u32)?
+        b.add(.Get, "/healthz", 1u32)?
+        b.add(.Get, "/api/protocol", 2u32)?
+        b.add(.Get, "/api/screen", 3u32)?
+        b.add(.Post, "/api/agent", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return harden(res)
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        match req.route_id() {
+            0u32 => html_response(),
+            1u32 => json_body(200u16, HealthResponse { ok: true, os: OS_NAME.clone(), version: OS_VERSION.clone() }),
+            2u32 => json_body(200u16, protocol_manifest()),
+            3u32 => {
+                if !authorized(req, token) {
+                    return unauthorized()
+                }
+                std.sync.Shared.with_mutex<OsState, http.Response>(store, |mut st: OsState| -> http.Response {
+                    tick_os(mut st, now_ns)
+                    screen_json_locked(st, now_ns)
+                })
+            }
+            4u32 => {
+                if !authorized(req, token) {
+                    return unauthorized()
+                }
+                match decode_agent(req) {
+                    .Err(message) => api_error(400u16, "bad_request", message),
+                    .Ok(parsed) => dispatch_agent(store, parsed, now_ns),
+                }
+            }
+            _ => api_error(404u16, "not_found", "not found"),
+        }
+    }
+}

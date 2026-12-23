@@ -1,0 +1,816 @@
+/// cthun core: an in-memory VFS, cooperative process table, shell and 80x24 text screen.
+/// Everything here is pure state + explicit timestamps so it is directly unit-testable.
+namespace cthun
+
+pub const OS_NAME: str = "cthun"
+pub const OS_VERSION: str = "0.1.0"
+pub const SCREEN_W: u64 = 80u64
+pub const SCREEN_H: u64 = 24u64
+pub const MAX_TERM_LINES: u64 = 300u64
+pub const MAX_LINE_BYTES: u64 = 240u64
+pub const MAX_PATH_BYTES: u64 = 128u64
+pub const MAX_PATH_PARTS: u64 = 16u64
+pub const MAX_SEGMENT_BYTES: u64 = 64u64
+pub const MAX_FILES: u64 = 128u64
+pub const MAX_FILE_BYTES: u64 = 16384u64
+pub const MAX_TOTAL_BYTES: u64 = 262144u64
+pub const MAX_CMD_BYTES: u64 = 512u64
+pub const MAX_TOKENS: u64 = 32u64
+pub const MAX_PROC_NAME: u64 = 32u64
+pub const MAX_PROCS: u64 = 64u64
+pub const MAX_SLEEP_SECS: u64 = 86400u64
+pub const MAX_CMD_LINE_OUT: u64 = 120u64
+pub const TICK_NS: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq)
+pub enum OsError {
+    BadPath
+    NotFound
+    IsDir
+    NotDir
+    Exists
+    NotEmpty
+    TooBig
+    TooMany
+    Protected
+    BadName
+    BadInput
+}
+
+pub fn OsError.code(e: OsError) -> str {
+    match e {
+        .BadPath => "bad_path",
+        .NotFound => "not_found",
+        .IsDir => "is_dir",
+        .NotDir => "not_dir",
+        .Exists => "exists",
+        .NotEmpty => "not_empty",
+        .TooBig => "too_big",
+        .TooMany => "too_many",
+        .Protected => "protected",
+        .BadName => "bad_name",
+        .BadInput => "bad_input",
+    }
+}
+
+pub fn OsError.message(e: OsError) -> str {
+    match e {
+        .BadPath => "invalid path",
+        .NotFound => "not found",
+        .IsDir => "is a directory",
+        .NotDir => "not a directory",
+        .Exists => "already exists",
+        .NotEmpty => "directory not empty",
+        .TooBig => "content too large",
+        .TooMany => "too many files",
+        .Protected => "protected resource",
+        .BadName => "invalid name",
+        .BadInput => "invalid input",
+    }
+}
+
+pub struct FsEntry {
+    pub path: str,
+    pub is_dir: bool,
+    pub data: str,
+}
+
+pub struct DirItem {
+    pub name: str,
+    pub path: str,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub struct Proc {
+    pub pid: u64,
+    pub name: str,
+    pub state: str,
+    pub ticks: u64,
+    pub wake_ns: u64,
+}
+
+pub struct OsState {
+    pub entries: Vec<FsEntry>,
+    pub procs: Vec<Proc>,
+    pub next_pid: u64,
+    pub term: Vec<str>,
+    pub cwd: str,
+    pub boot_ns: u64,
+    pub last_tick_ns: u64,
+    pub commands: u64,
+}
+
+pub fn os_state_new(now_ns: u64) -> OsState {    let entries: Vec<FsEntry> = []
+    entries.push(FsEntry { path: "/", is_dir: true, data: "" })
+    entries.push(FsEntry { path: "/bin", is_dir: true, data: "" })
+    entries.push(FsEntry { path: "/etc", is_dir: true, data: "" })
+    entries.push(FsEntry { path: "/home", is_dir: true, data: "" })
+    entries.push(FsEntry { path: "/var", is_dir: true, data: "" })
+    entries.push(FsEntry { path: "/var/log", is_dir: true, data: "" })
+    entries.push(FsEntry {
+        path: "/etc/motd",
+        is_dir: false,
+        data: "Welcome to cthun, a small OS written in Blood.\nType 'help' for commands.\n",
+    })
+    entries.push(FsEntry { path: "/etc/hostname", is_dir: false, data: "cthun\n" })
+    entries.push(FsEntry {
+        path: "/bin/README",
+        is_dir: false,
+        data: "Built-in shell commands: help ls pwd cd cat write append mkdir rm ps spawn kill stat uname whoami echo clear\n",
+    })
+    entries.push(FsEntry {
+        path: "/home/README",
+        is_dir: false,
+        data: "This is an in-memory filesystem. Try: write /home/hello.txt hi there\n",
+    })
+    entries.push(FsEntry { path: "/var/log/boot.log", is_dir: false, data: "cthun boot: ok\n" })
+
+    let procs: Vec<Proc> = []
+    procs.push(Proc { pid: 1u64, name: "init", state: "running", ticks: 0u64, wake_ns: 0u64 })
+    procs.push(Proc { pid: 2u64, name: "shell", state: "running", ticks: 0u64, wake_ns: 0u64 })
+
+    let term: Vec<str> = []
+    term.push("cthun 0.1.0 (Blood unikernel, single-address-space)")
+    term.push("boot: vfs ok, scheduler ok, screen 80x24 ok")
+    term.push("type 'help' for commands")
+
+    OsState {
+        entries,
+        procs,
+        next_pid: 3u64,
+        term,
+        cwd: "/",
+        boot_ns: now_ns,
+        last_tick_ns: now_ns,
+        commands: 0u64,
+    }
+}
+
+// ---------- paths ----------
+
+fn has_control_or_backslash(s: str, reject_backslash: bool) -> bool {
+    for c in s.chars() {
+        if c < 32u32 || c == 127u32 {
+            return true
+        }
+        if reject_backslash && (c == 92u32 || c == 37u32) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_bad_command_chars(s: str) -> bool {
+    for c in s.chars() {
+        if (c < 32u32 && c != 9u32) || c == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalizes a path against cwd. Rejects empty/oversized paths, control bytes, backslashes,
+/// '..' escapes above root, oversized segments and too many components.
+pub fn normalize_path(cwd: str, raw: str) -> Result<str, OsError> {
+    if raw.len() == 0u64 || raw.len() > MAX_PATH_BYTES {
+        return .Err(OsError.BadPath)
+    }
+    if has_control_or_backslash(raw, true) {
+        return .Err(OsError.BadPath)
+    }
+    let parts: Vec<str> = []
+    if !raw.starts_with("/") {
+        for seg in cwd.split("/") {
+            if seg.len() > 0u64 {
+                parts.push(seg.clone())
+            }
+        }
+    }
+    for seg in raw.split("/") {
+        if seg.len() == 0u64 || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if parts.len() == 0u64 {
+                return .Err(OsError.BadPath)
+            }
+            let _ = parts.pop() ?? ""
+        } else {
+            if seg.len() > MAX_SEGMENT_BYTES || parts.len() >= MAX_PATH_PARTS {
+                return .Err(OsError.BadPath)
+            }
+            parts.push(seg.clone())
+        }
+    }
+    if parts.len() == 0u64 {
+        return .Ok("/")
+    }
+    let out: str = ""
+    for seg in parts {
+        out.push("/")
+        out.push(seg)
+    }
+    if out.len() > MAX_PATH_BYTES {
+        return .Err(OsError.BadPath)
+    }
+    .Ok(out)
+}
+
+pub fn parent_of(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last = i
+            found = true
+        }
+    }
+    if !found || last == 0u64 {
+        "/"
+    } else {
+        path[0..last].clone()
+    }
+}
+
+pub fn base_name(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last = i
+            found = true
+        }
+    }
+    if found {
+        path[(last + 1u64)..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+// ---------- VFS ----------
+
+fn entry_index(state: OsState, path: str) -> Option<u64> {
+    for i in 0..state.entries.len() {
+        if state.entries[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn total_bytes(state: OsState) -> u64 {
+    let total: u64 = 0u64
+    for e in state.entries {
+        if !e.is_dir {
+            total += e.data.len()
+        }
+    }
+    total
+}
+
+pub fn vfs_exists(state: OsState, path: str) -> bool {
+    entry_index(state, path).is_some()
+}
+
+pub fn vfs_total_bytes(state: OsState) -> u64 {
+    total_bytes(state)
+}
+
+pub fn vfs_is_dir(state: OsState, path: str) -> Result<bool, OsError> {
+    match entry_index(state, path) {
+        .Some(i) => .Ok(state.entries[i].is_dir),
+        .None => .Err(OsError.NotFound),
+    }
+}
+
+pub fn vfs_read(state: OsState, path: str) -> Result<str, OsError> {
+    match entry_index(state, path) {
+        .Some(i) => {
+            if state.entries[i].is_dir {
+                .Err(OsError.IsDir)
+            } else {
+                .Ok(state.entries[i].data.clone())
+            }
+        }
+        .None => .Err(OsError.NotFound),
+    }
+}
+
+pub fn vfs_write(mut state: OsState, path: str, content: str) -> Result<(), OsError> {
+    if path == "/" {
+        return .Err(OsError.IsDir)
+    }
+    if content.len() > MAX_FILE_BYTES {
+        return .Err(OsError.TooBig)
+    }
+    let parent: str = parent_of(path)
+    let parent_ok: bool = match entry_index(state, parent) {
+        .Some(i) => state.entries[i].is_dir,
+        .None => false,
+    }
+    if !parent_ok {
+        return .Err(OsError.NotFound)
+    }
+    match entry_index(state, path) {
+        .Some(i) => {
+            if state.entries[i].is_dir {
+                return .Err(OsError.IsDir)
+            }
+            let old_len: u64 = state.entries[i].data.len()
+            let base: u64 = total_bytes(state)
+            let next_total: u64 = base - old_len + content.len()
+            if next_total > MAX_TOTAL_BYTES {
+                return .Err(OsError.TooBig)
+            }
+            state.entries[i].data = content.clone()
+        }
+        .None => {
+            if state.entries.len() >= MAX_FILES {
+                return .Err(OsError.TooMany)
+            }
+            if total_bytes(state) + content.len() > MAX_TOTAL_BYTES {
+                return .Err(OsError.TooBig)
+            }
+            state.entries.push(FsEntry { path: path.clone(), is_dir: false, data: content.clone() })
+        }
+    }
+    .Ok(())
+}
+
+pub fn vfs_mkdir(mut state: OsState, path: str) -> Result<(), OsError> {
+    if path == "/" {
+        return .Err(OsError.Exists)
+    }
+    if entry_index(state, path).is_some() {
+        return .Err(OsError.Exists)
+    }
+    let parent: str = parent_of(path)
+    let parent_ok: bool = match entry_index(state, parent) {
+        .Some(i) => state.entries[i].is_dir,
+        .None => false,
+    }
+    if !parent_ok {
+        return .Err(OsError.NotFound)
+    }
+    if state.entries.len() >= MAX_FILES {
+        return .Err(OsError.TooMany)
+    }
+    state.entries.push(FsEntry { path: path.clone(), is_dir: true, data: "" })
+    .Ok(())
+}
+
+pub fn vfs_remove(mut state: OsState, path: str) -> Result<(), OsError> {
+    if path == "/" || path == "/bin" || path == "/etc" {
+        return .Err(OsError.Protected)
+    }
+    let idx: u64 = match entry_index(state, path) {
+        .Some(i) => i,
+        .None => return .Err(OsError.NotFound),
+    }
+    if state.entries[idx].is_dir {
+        let prefix: str = "${path}/"
+        for e in state.entries {
+            if e.path.starts_with(prefix) {
+                return .Err(OsError.NotEmpty)
+            }
+        }
+    }
+    try {
+        let _ = state.entries.remove(idx)?
+        .Ok(())
+    } catch {
+        std.NotFound { .. } => .Err(OsError.NotFound),
+    }
+}
+
+pub fn vfs_list(state: OsState, path: str) -> Result<Vec<DirItem>, OsError> {
+    let is_dir: bool = match entry_index(state, path) {
+        .Some(i) => state.entries[i].is_dir,
+        .None => return .Err(OsError.NotFound),
+    }
+    if !is_dir {
+        return .Err(OsError.NotDir)
+    }
+    let items: Vec<DirItem> = []
+    for e in state.entries {
+        if e.path == path {
+            continue
+        }
+        if parent_of(e.path) == path {
+            items.push(DirItem {
+                name: base_name(e.path),
+                path: e.path.clone(),
+                is_dir: e.is_dir,
+                size: if e.is_dir { 0u64 } else { e.data.len() },
+            })
+        }
+    }
+    .Ok(items)
+}
+
+// ---------- processes and ticks ----------
+
+pub fn tick_os(mut state: OsState, now_ns: u64) {
+    if now_ns < state.last_tick_ns {
+        state.last_tick_ns = now_ns
+        return
+    }
+    let elapsed: u64 = now_ns - state.last_tick_ns
+    if elapsed < TICK_NS {
+        return
+    }
+    let steps: u64 = elapsed / TICK_NS
+    state.last_tick_ns = now_ns
+    for i in 0..state.procs.len() {
+        if state.procs[i].state == "running" {
+            state.procs[i].ticks += steps
+        } else if state.procs[i].state == "sleeping" && now_ns >= state.procs[i].wake_ns {
+            state.procs[i].state = "done"
+        }
+    }
+}
+
+pub fn valid_proc_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > MAX_PROC_NAME {
+        return false
+    }
+    for c in name.chars() {
+        let ok: bool = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32) || (c >= 48u32 && c <= 57u32) || c == 95u32 || c == 45u32
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn proc_spawn(mut state: OsState, name: str, sleep_secs: u64, now_ns: u64) -> Result<u64, OsError> {
+    if !valid_proc_name(name) {
+        return .Err(OsError.BadName)
+    }
+    if sleep_secs > MAX_SLEEP_SECS {
+        return .Err(OsError.TooBig)
+    }
+    if state.procs.len() >= MAX_PROCS {
+        return .Err(OsError.TooMany)
+    }
+    let pid: u64 = state.next_pid
+    state.next_pid += 1u64
+    let st: str = if sleep_secs > 0u64 { "sleeping" } else { "running" }
+    let delta: u64 = sleep_secs * TICK_NS
+    let wake: u64 = if sleep_secs > 0u64 {
+        if now_ns > std.u64.MAX - delta { std.u64.MAX } else { now_ns + delta }
+    } else {
+        0u64
+    }
+    state.procs.push(Proc { pid, name: name.clone(), state: st, ticks: 0u64, wake_ns: wake })
+    .Ok(pid)
+}
+
+pub fn proc_kill(mut state: OsState, pid: u64) -> Result<(), OsError> {
+    if pid <= 2u64 {
+        return .Err(OsError.Protected)
+    }
+    for i in 0..state.procs.len() {
+        if state.procs[i].pid == pid {
+            return try {
+                let _ = state.procs.remove(i)?
+                .Ok(())
+            } catch {
+                std.NotFound { .. } => .Err(OsError.NotFound),
+            }
+        }
+    }
+    .Err(OsError.NotFound)
+}
+
+// ---------- terminal and screen ----------
+
+/// Collapses any non-printable byte to '?' (tab becomes two spaces) so every rendered row is ASCII.
+pub fn sanitize_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 9u8 {
+            out.push_str("  ")
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn clamp_line(s: str) -> str {
+    let clean: str = sanitize_ascii(s)
+    if clean.len() <= MAX_LINE_BYTES {
+        return clean
+    }
+    let cut: u64 = MAX_LINE_BYTES - 3u64
+    "${clean[0..cut]}..."
+}
+
+fn term_push(mut state: OsState, line: str) {
+    state.term.push(clamp_line(line))
+    if state.term.len() > MAX_TERM_LINES {
+        let excess: u64 = state.term.len() - MAX_TERM_LINES
+        state.term = state.term.slice(excess, state.term.len())
+    }
+}
+
+fn term_append_output(mut state: OsState, output: str) {
+    let rows: Vec<str> = output.split("\n")
+    let added: u64 = 0u64
+    for row in rows {
+        if added >= MAX_CMD_LINE_OUT {
+            term_push(mut state, "... (output truncated)")
+            break
+        }
+        term_push(mut state, row)
+        added += 1u64
+    }
+}
+
+fn wrap_text(line: str) -> Vec<str> {
+    let clean: str = clamp_line(line)
+    let rows: Vec<str> = []
+    if clean.len() == 0u64 {
+        rows.push("")
+        return rows
+    }
+    let at: u64 = 0u64
+    while at < clean.len() {
+        let end: u64 = std.num.min<u64>(at + SCREEN_W, clean.len())
+        rows.push(clean[at..end].clone())
+        at = end
+    }
+    rows
+}
+
+fn pad_row(row: str) -> str {
+    if row.len() >= SCREEN_W {
+        return row[0..SCREEN_W].clone()
+    }
+    let spaces: u64 = SCREEN_W - row.len()
+    "${row}${repeat_spaces(spaces)}"
+}
+
+fn repeat_spaces(n: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        out.push_byte(32u8)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+/// Renders the last 24 rows of terminal output plus the prompt as an 80-column grid.
+pub fn render_screen(state: OsState) -> Vec<str> {
+    let all: Vec<str> = []
+    for line in state.term {
+        for row in wrap_text(line) {
+            all.push(row.clone())
+        }
+    }
+    all.push("cthun> ")
+    let start: u64 = if all.len() > SCREEN_H { all.len() - SCREEN_H } else { 0u64 }
+    let out: Vec<str> = []
+    for i in start..all.len() {
+        out.push(pad_row(all[i]))
+    }
+    while out.len() < SCREEN_H {
+        out.push(pad_row(""))
+    }
+    out
+}
+
+pub fn term_read(state: OsState, limit: u64) -> Vec<str> {
+    let want: u64 = if limit == 0u64 || limit > MAX_TERM_LINES { MAX_TERM_LINES } else { limit }
+    let start: u64 = if state.term.len() > want { state.term.len() - want } else { 0u64 }
+    let out: Vec<str> = []
+    for i in start..state.term.len() {
+        out.push(state.term[i].clone())
+    }
+    out
+}
+
+// ---------- shell ----------
+
+fn shell_help() -> str {
+    "commands:\n  help                     this text\n  ls [path]                list a directory\n  pwd                      print working directory\n  cd [path]                change directory\n  cat <path>               print a file\n  write <path> <text...>   create or replace a file\n  append <path> <text...>  append to a file\n  mkdir <path>             create a directory\n  rm <path>                remove a file or empty directory\n  ps                       list processes\n  spawn <name> [secs]      start a background process (sleeps if secs > 0)\n  kill <pid>               end a process (pid > 2)\n  stat                     OS and VFS usage\n  uname                    OS identity\n  whoami                   current user\n  echo <text...>           print text\n  clear                    clear the terminal"
+}
+
+fn error_line(e: OsError) -> str {
+    "error: ${OsError.message(e)}"
+}
+
+fn join_from(tokens: Vec<str>, from: u64) -> str {
+    let rest: Vec<str> = []
+    let i: u64 = 0u64
+    for t in tokens {
+        if i >= from {
+            rest.push(t.clone())
+        }
+        i += 1u64
+    }
+    std.text.join(rest, " ")
+}
+
+fn format_list(items: Vec<DirItem>) -> str {
+    let lines: Vec<str> = []
+    for it in items {
+        if it.is_dir {
+            lines.push("${it.name}/")
+        } else {
+            lines.push("${it.name}  ${it.size}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn format_procs(state: OsState) -> str {
+    let lines: Vec<str> = []
+    for p in state.procs {
+        let line: str = "${p.pid} ${p.state} ${p.ticks} ${p.name}"
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+fn run_command(mut state: OsState, tokens: Vec<str>, now_ns: u64) -> str {
+    if tokens.len() == 0u64 {
+        return ""
+    }
+    let cmd: str = tokens[0].clone()
+    if cmd == "help" {
+        return shell_help()
+    }
+    if cmd == "clear" {
+        state.term.clear()
+        return ""
+    }
+    if cmd == "pwd" {
+        return state.cwd.clone()
+    }
+    if cmd == "echo" {
+        return join_from(tokens, 1u64)
+    }
+    if cmd == "uname" {
+        return "${OS_NAME} ${OS_VERSION} (Blood unikernel, single-address-space)"
+    }
+    if cmd == "whoami" {
+        return "root"
+    }
+    if cmd == "stat" {
+        let up: u64 = if now_ns >= state.boot_ns { (now_ns - state.boot_ns) / 1_000_000u64 } else { 0u64 }
+        return "files: ${state.entries.len()}/${MAX_FILES}, bytes: ${total_bytes(state)}/${MAX_TOTAL_BYTES}, procs: ${state.procs.len()}, commands: ${state.commands}, uptime_ms: ${up}"
+    }
+    if cmd == "ls" {
+        let raw: str = if tokens.len() > 1u64 { tokens[1].clone() } else { "." }
+        return match normalize_path(state.cwd, raw) {
+            .Err(e) => error_line(e),
+            .Ok(path) => match vfs_list(state, path) {
+                .Err(e) => error_line(e),
+                .Ok(items) => format_list(items),
+            },
+        }
+    }
+    if cmd == "cd" {
+        if tokens.len() < 2u64 {
+            return error_line(OsError.BadInput)
+        }
+        return match normalize_path(state.cwd, tokens[1]) {
+            .Err(e) => error_line(e),
+            .Ok(path) => match vfs_is_dir(state, path) {
+                .Err(e) => error_line(e),
+                .Ok(true) => {
+                    state.cwd = path
+                    ""
+                }
+                .Ok(false) => "error: not a directory",
+            },
+        }
+    }
+    if cmd == "cat" {
+        if tokens.len() < 2u64 {
+            return "usage: cat <path>"
+        }
+        return match normalize_path(state.cwd, tokens[1]) {
+            .Err(e) => error_line(e),
+            .Ok(path) => match vfs_read(state, path) {
+                .Err(e) => error_line(e),
+                .Ok(data) => data,
+            },
+        }
+    }
+    if cmd == "write" || cmd == "append" {
+        if tokens.len() < 3u64 {
+            return "usage: ${cmd} <path> <text...>"
+        }
+        let text: str = join_from(tokens, 2u64)
+        return match normalize_path(state.cwd, tokens[1]) {
+            .Err(e) => error_line(e),
+            .Ok(path) => {
+                let next: str = if cmd == "append" {
+                    match vfs_read(state, path) {
+                        .Ok(existing) => "${existing}${text}",
+                        .Err(_) => text,
+                    }
+                } else {
+                    text
+                }
+                match vfs_write(mut state, path, next) {
+                    .Err(e) => error_line(e),
+                    .Ok(_) => "wrote ${next.len()} bytes to ${path}",
+                }
+            }
+        }
+    }
+    if cmd == "mkdir" {
+        if tokens.len() < 2u64 {
+            return "usage: mkdir <path>"
+        }
+        return match normalize_path(state.cwd, tokens[1]) {
+            .Err(e) => error_line(e),
+            .Ok(path) => match vfs_mkdir(mut state, path) {
+                .Err(e) => error_line(e),
+                .Ok(_) => "",
+            },
+        }
+    }
+    if cmd == "rm" {
+        if tokens.len() < 2u64 {
+            return "usage: rm <path>"
+        }
+        return match normalize_path(state.cwd, tokens[1]) {
+            .Err(e) => error_line(e),
+            .Ok(path) => match vfs_remove(mut state, path) {
+                .Err(e) => error_line(e),
+                .Ok(_) => "",
+            },
+        }
+    }
+    if cmd == "ps" {
+        return "pid state ticks name\n${format_procs(state)}"
+    }
+    if cmd == "spawn" {
+        if tokens.len() < 2u64 {
+            return "usage: spawn <name> [secs]"
+        }
+        let secs: u64 = if tokens.len() > 2u64 { std.num.parse_u64(tokens[2]) ?? 0u64 } else { 0u64 }
+        return match proc_spawn(mut state, tokens[1], secs, now_ns) {
+            .Err(e) => error_line(e),
+            .Ok(pid) => "spawned pid ${pid} (${tokens[1]})",
+        }
+    }
+    if cmd == "kill" {
+        if tokens.len() < 2u64 {
+            return "usage: kill <pid>"
+        }
+        let pid: u64 = std.num.parse_u64(tokens[1]) ?? 0u64
+        if pid == 0u64 {
+            return "usage: kill <pid>"
+        }
+        return match proc_kill(mut state, pid) {
+            .Err(e) => error_line(e),
+            .Ok(_) => "killed pid ${pid}",
+        }
+    }
+    "error: unknown command '${cmd}' (try help)"
+}
+
+/// Runs one line through the built-in shell, updating the terminal transcript, and returns output.
+/// Never fails: bad input becomes an error line on the terminal.
+pub fn term_exec(mut state: OsState, raw_line: str, now_ns: u64) -> str {
+    tick_os(mut state, now_ns)
+    let trimmed: str = raw_line.trim()
+    let echo_line: str = clamp_line("cthun> ${trimmed}")
+    term_push(mut state, echo_line)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    if trimmed.len() > MAX_CMD_BYTES || has_bad_command_chars(trimmed) {
+        let msg: str = "error: invalid input (too long or contains control characters)"
+        term_append_output(mut state, msg)
+        return msg
+    }
+    let spaced: str = trimmed.replace("\t", " ")
+    let tokens: Vec<str> = []
+    for part in spaced.split(" ") {
+        if part.len() > 0u64 {
+            if tokens.len() >= MAX_TOKENS {
+                let msg: str = "error: too many arguments"
+                term_append_output(mut state, msg)
+                return msg
+            }
+            tokens.push(part.clone())
+        }
+    }
+    state.commands += 1u64
+    let output: str = run_command(mut state, tokens, now_ns)
+    if !(trimmed == "clear") {
+        term_append_output(mut state, output)
+    }
+    output
+}

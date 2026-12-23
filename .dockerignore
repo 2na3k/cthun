@@ -1,0 +1,11 @@
+.git
+.blood
+cthun
+*.log
+tests
+docs
+Dockerfile
+.dockerignore
+README.md
+LICENSE
+AGENTS.md

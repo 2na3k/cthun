@@ -1,0 +1,63 @@
+namespace cthun
+
+fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bs: Vec<u8> = std.sys.Random.bytes(24u64)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    for b in bs {
+        out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+fn env_text(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    provide { std.sys.Host } {
+        let env_token: str = env_text("CTHUN_TOKEN")
+        let token: str = if env_token.len() >= 1u64 {
+            env_token.clone()
+        } else {
+            random_token()?
+        }
+
+        let now_ns: u64 = std.sys.Clock.now()
+        let store: std.sync.Shared<std.sync.Mutex<OsState>> = std.sync.Shared.new_mutex<OsState>(os_state_new(now_ns))
+
+        let port_text: str = env_text("CTHUN_PORT")
+        let port_num: u64 = if port_text.len() > 0u64 { std.num.parse_u64(port_text) ?? 8080u64 } else { 8080u64 }
+        let port: u16 = if port_num > 0u64 && port_num <= 65535u64 { port_num.to_u16() } else { 8080u16 }
+
+        let bind_text: str = env_text("CTHUN_BIND")
+        let addr: u32 = if bind_text == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
+
+        std.sys.Stdio.eprintln("cthun ${OS_VERSION}: boot ok (screen /, agent protocol /api/agent)")
+        if bind_text == "0.0.0.0" {
+            std.sys.Stdio.eprintln("cthun: listening on 0.0.0.0:${port}")
+        } else {
+            std.sys.Stdio.eprintln("cthun: listening on 127.0.0.1:${port}")
+        }
+        if env_token.len() >= 1u64 {
+            if env_token.len() < 16u64 {
+                std.sys.Stdio.eprintln("cthun: warning: CTHUN_TOKEN is shorter than 16 characters")
+            }
+            std.sys.Stdio.eprintln("cthun: agent token loaded from CTHUN_TOKEN")
+        } else {
+            std.sys.Stdio.eprintln("cthun: generated agent token: ${token}")
+            std.sys.Stdio.eprintln("cthun: pass CTHUN_TOKEN to set a stable token")
+        }
+
+        let options: http.ServeOptions = http.ServeOptions {
+            addr,
+            config: http.Config { max_body: MAX_BODY_BYTES },
+            max_conns: 128u64,
+        }
+        provide { CthunApp(move store, token) } {
+            http.serve_with(port, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+        }
+    }
+}

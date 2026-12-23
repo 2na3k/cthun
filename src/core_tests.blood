@@ -1,0 +1,146 @@
+namespace cthun
+
+fn test_path(cwd: str, raw: str) -> str {
+    match normalize_path(cwd, raw) {
+        .Ok(p) => p,
+        .Err(_) => "/bad",
+    }
+}
+
+test "normalize_path resolves relative and parent segments" {
+    assert test_path("/", "/") == "/"
+    assert test_path("/", "/home/a") == "/home/a"
+    assert test_path("/home", "a.txt") == "/home/a.txt"
+    assert test_path("/home/a", "..") == "/home"
+    assert test_path("/", "/a//b/./c") == "/a/b/c"
+    assert test_path("/a/b", "../../x") == "/x"
+}
+
+test "normalize_path rejects traversal and hostile bytes" {
+    let escaped: bool = match normalize_path("/", "/..") { .Err(OsError.BadPath) => true, _ => false }
+    let rel_escaped: bool = match normalize_path("/a", "../../x") { .Err(OsError.BadPath) => true, _ => false }
+    let ctrl: bool = match normalize_path("/", "/a\x01b") { .Err(OsError.BadPath) => true, _ => false }
+    let backslash: bool = match normalize_path("/", "/a\\b") { .Err(OsError.BadPath) => true, _ => false }
+    let percent: bool = match normalize_path("/", "/%2e%2e%2fetc") { .Err(OsError.BadPath) => true, _ => false }
+    let empty: bool = match normalize_path("/", "") { .Err(OsError.BadPath) => true, _ => false }
+    let too_long: bool = match normalize_path("/", "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") { .Err(OsError.BadPath) => true, _ => false }
+    assert escaped && rel_escaped && ctrl && backslash && percent && empty && too_long
+}
+
+test "vfs write read mkdir remove and limits" {
+    let st = os_state_new(0u64)
+    let motd: str = match vfs_read(st, "/etc/motd") { .Ok(v) => v, .Err(_) => "" }
+    assert motd.starts_with("Welcome to cthun")
+    assert match vfs_read(st, "/etc") { .Err(OsError.IsDir) => true, _ => false }
+    assert match vfs_read(st, "/nope") { .Err(OsError.NotFound) => true, _ => false }
+
+    assert match vfs_write(mut st, "/home/a.txt", "hello") { .Ok(_) => true, _ => false }
+    let a: str = match vfs_read(st, "/home/a.txt") { .Ok(v) => v, .Err(_) => "" }
+    assert a == "hello"
+    assert match vfs_write(mut st, "/missing/a.txt", "x") { .Err(OsError.NotFound) => true, _ => false }
+    assert match vfs_write(mut st, "/home/a.txt", "x".repeat(17000u64)) { .Err(OsError.TooBig) => true, _ => false }
+    assert match vfs_mkdir(mut st, "/home/sub") { .Ok(_) => true, _ => false }
+    assert match vfs_mkdir(mut st, "/home/sub") { .Err(OsError.Exists) => true, _ => false }
+    assert match vfs_remove(mut st, "/home") { .Err(OsError.NotEmpty) => true, _ => false }
+    assert match vfs_remove(mut st, "/etc") { .Err(OsError.Protected) => true, _ => false }
+    assert match vfs_remove(mut st, "/home/sub") { .Ok(_) => true, _ => false }
+    assert match vfs_remove(mut st, "/home/a.txt") { .Ok(_) => true, _ => false }
+    assert match vfs_list(st, "/home") { .Ok(items) => items.len() == 1u64, _ => false }
+}
+
+test "shell supports filesystem, processes and clear" {
+    let st = os_state_new(1_000_000_000u64)
+    let out: str = term_exec(mut st, "write /home/notes.txt hello cthun", 2_000_000_000u64)
+    assert out == "wrote 11 bytes to /home/notes.txt"
+    assert term_exec(mut st, "cat /home/notes.txt", 2_000_000_000u64) == "hello cthun"
+    assert term_exec(mut st, "cd /home", 2_000_000_000u64) == ""
+    assert st.cwd == "/home"
+    assert term_exec(mut st, "pwd", 2_000_000_000u64) == "/home"
+    assert term_exec(mut st, "ls", 2_000_000_000u64).contains("notes.txt")
+    assert term_exec(mut st, "cd ..", 2_000_000_000u64) == ""
+    assert st.cwd == "/"
+
+    let spawn_out: str = term_exec(mut st, "spawn worker", 2_000_000_000u64)
+    assert spawn_out == "spawned pid 3 (worker)"
+    assert term_exec(mut st, "ps", 2_000_000_000u64).contains("worker")
+    assert term_exec(mut st, "kill 1", 2_000_000_000u64).contains("protected")
+    assert term_exec(mut st, "kill 3", 2_000_000_000u64) == "killed pid 3"
+    assert !term_exec(mut st, "ps", 2_000_000_000u64).contains("worker")
+    assert term_exec(mut st, "nope", 2_000_000_000u64).contains("unknown command")
+    assert term_exec(mut st, "echo a\tb", 2_000_000_000u64) == "a b"
+
+    let before: u64 = st.term.len()
+    assert term_exec(mut st, "clear", 2_000_000_000u64) == ""
+    assert st.term.len() == 0u64 && before > 0u64
+}
+
+test "shell rejects bad input and bounds output" {
+    let st = os_state_new(0u64)
+    let long: str = "echo ${"a".repeat(600u64)}"
+    assert term_exec(mut st, long, 0u64).contains("invalid input")
+    let ctrl: str = term_exec(mut st, "echo a\x01b", 0u64)
+    assert ctrl.contains("invalid input")
+    let many: Vec<str> = []
+    for _ in 0..40u64 {
+        many.push("x")
+    }
+    let too_many: str = term_exec(mut st, "echo ${std.text.join(many, " ")}", 0u64)
+    assert too_many.contains("too many arguments")
+
+    let lines: str = "line\n".repeat(200u64)
+    assert match vfs_write(mut st, "/home/many.txt", lines) { .Ok(_) => true, _ => false }
+    let cat_out: str = term_exec(mut st, "cat /home/many.txt", 0u64)
+    assert cat_out.len() == 1000u64
+    assert st.term.len() <= MAX_TERM_LINES
+    assert st.term[st.term.len() - 1u64] == "... (output truncated)"
+
+    let big: str = "x".repeat(16000u64)
+    assert match vfs_write(mut st, "/home/big.txt", big) { .Ok(_) => true, _ => false }
+    let cat_big: str = term_exec(mut st, "cat /home/big.txt", 0u64)
+    assert cat_big.len() == 16000u64
+    let last: str = st.term[st.term.len() - 1u64].clone()
+    assert last.len() == MAX_LINE_BYTES
+    assert last.ends_with("...")
+}
+
+test "ticks age running processes and wake sleeping jobs" {
+    let st = os_state_new(0u64)
+    let spawned: u64 = match proc_spawn(mut st, "sleeper", 5u64, 0u64) { .Ok(v) => v, .Err(_) => 99u64 }
+    assert spawned == 3u64
+    assert match proc_spawn(mut st, "bad name!", 0u64, 0u64) { .Err(OsError.BadName) => true, _ => false }
+    assert match proc_spawn(mut st, "huge", 18446744073709551615u64, 0u64) { .Err(OsError.TooBig) => true, _ => false }
+    assert st.procs.len() == 3u64
+    tick_os(mut st, 1_000_000_000u64)
+    assert st.procs[0u64].ticks == 1u64
+    assert st.procs[2u64].state == "sleeping"
+    tick_os(mut st, 6_000_000_000u64)
+    assert st.procs[0u64].ticks == 6u64
+    assert st.procs[2u64].state == "done"
+}
+
+test "screen is 80x24 ASCII and sanitizes hostile output" {
+    let st = os_state_new(0u64)
+    assert match vfs_write(mut st, "/home/evil.txt", "red \x1b[31m text\nsecond") { .Ok(_) => true, _ => false }
+    let _ = term_exec(mut st, "cat /home/evil.txt", 0u64)
+    let rows: Vec<str> = render_screen(st)
+    assert rows.len() == SCREEN_H
+    for row in rows {
+        assert row.len() == SCREEN_W
+        for c in row.chars() {
+            assert c >= 32u32 && c < 127u32
+        }
+    }
+    let joined: str = std.text.join(rows, "\n")
+    assert joined.contains("?[31m")
+    assert joined.contains("cthun> ")
+
+    let st2 = os_state_new(0u64)
+    let _ = term_exec(mut st2, "clear", 0u64)
+    let long_text: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstu"
+    let _ = term_exec(mut st2, "echo ${long_text}", 0u64)
+    let rows2: Vec<str> = render_screen(st2)
+    assert rows2[4u64] == "cthun> ${" ".repeat(73u64)}"
+    assert rows2[23u64] == " ".repeat(80u64)
+    assert std.text.join(rows2, "\n").contains("abcdefghijklmnopqrstu")
+    assert term_read(st2, 2u64).len() == 2u64
+}

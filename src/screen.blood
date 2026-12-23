@@ -1,0 +1,170 @@
+namespace cthun
+
+pub const SCREEN_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cthun — an OS in Blood</title>
+<style>
+  :root { --bg: #0c0d10; --panel: #14161b; --line: #262a33; --ink: #e6e8ee; --muted: #8b93a7; --accent: #ff4d4d; --ok: #6ee7a8; --err: #ff8c8c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(1200px 600px at 50% -10%, #1a1d26 0%, var(--bg) 60%); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; min-height: 100vh; display: flex; flex-direction: column; align-items: center; padding: 28px 16px 40px; }
+  header { width: min(980px, 100%); display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 14px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .04em; font-weight: 600; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); font-size: 12px; }
+  .panel { width: min(980px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: 0 24px 60px rgba(0,0,0,.45); }
+  .bar { display: flex; gap: 8px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err); display: inline-block; margin-right: 6px; }
+  .dot.on { background: var(--ok); }
+  .bar .grow { flex: 1; }
+  #screen { margin: 0; padding: 16px 18px; height: 456px; overflow: auto; background: #0a0b0e; color: #d8dce8; font-size: 13px; line-height: 18px; white-space: pre; user-select: text; }
+  .termform { display: flex; gap: 10px; align-items: center; padding: 12px 14px; border-top: 1px solid var(--line); background: #101217; }
+  .termform .prompt { color: var(--accent); font-size: 13px; white-space: nowrap; }
+  input[type=text], input[type=password] { flex: 1; min-width: 0; background: #0a0b0e; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; font: inherit; font-size: 13px; outline: none; }
+  input:focus { border-color: #4a5266; }
+  button { background: #1d2230; color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 9px 13px; font: inherit; font-size: 12px; cursor: pointer; }
+  button:hover { background: #262c3d; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #140404; font-weight: 700; }
+  .authrow { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); background: #0f1116; flex-wrap: wrap; }
+  .authrow label { color: var(--muted); font-size: 12px; }
+  .authrow input { max-width: 340px; }
+  .last { padding: 8px 14px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); min-height: 34px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .hint { width: min(980px, 100%); color: var(--muted); font-size: 11px; margin-top: 12px; line-height: 1.6; }
+  code { color: #c7cde0; }
+  @media (max-width: 640px) { #screen { font-size: 10px; line-height: 14px; height: 340px; padding: 10px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>cthun<span>.</span> an OS in Blood</h1>
+  <div class="sub">screen 80×24 · built-in terminal · agent protocol</div>
+</header>
+<section class="panel" aria-label="cthun terminal">
+  <div class="bar">
+    <span><span id="dot" class="dot"></span><span id="state">connecting…</span></span>
+    <span class="grow"></span>
+    <span id="status">—</span>
+  </div>
+  <form id="auth" class="authrow">
+    <label for="token">agent token</label>
+    <input id="token" type="password" autocomplete="off" placeholder="CTHUN_TOKEN from boot log">
+    <button type="submit" class="primary">Connect</button>
+    <button type="button" id="forget">Forget</button>
+  </form>
+  <pre id="screen" aria-live="polite"></pre>
+  <form id="term" class="termform">
+    <span class="prompt">cthun&gt;</span>
+    <input id="line" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" placeholder="type a command, e.g. help" aria-label="Terminal command">
+    <button type="submit">Send</button>
+  </form>
+  <div id="last" class="last"></div>
+</section>
+<div class="hint">
+  Agents: <code>POST /api/agent</code> with <code>Authorization: Bearer &lt;token&gt;</code> and JSON <code>{"method":"term.exec","params":{"line":"help"}}</code>.
+  Manifest: <code>GET /api/protocol</code>. Screen JSON: <code>GET /api/screen</code>.
+</div>
+<script>
+(function () {
+  "use strict";
+  var tokenEl = document.getElementById("token");
+  var screenEl = document.getElementById("screen");
+  var statusEl = document.getElementById("status");
+  var stateEl = document.getElementById("state");
+  var dotEl = document.getElementById("dot");
+  var lastEl = document.getElementById("last");
+  var lineEl = document.getElementById("line");
+  var termForm = document.getElementById("term");
+  var authForm = document.getElementById("auth");
+  var forgetBtn = document.getElementById("forget");
+  var token = sessionStorage.getItem("cthun_token") || "";
+  var timer = null;
+  var busy = false;
+
+  function setState(on, text) {
+    dotEl.className = on ? "dot on" : "dot";
+    stateEl.textContent = text;
+  }
+
+  function headers(extra) {
+    var h = { "Authorization": "Bearer " + token };
+    if (extra) { for (var k in extra) { h[k] = extra[k]; } }
+    return h;
+  }
+
+  function refresh() {
+    if (!token || busy) { if (!token) setState(false, "enter token"); return; }
+    busy = true;
+    fetch("/api/screen", { headers: headers(), cache: "no-store" })
+      .then(function (r) {
+        if (r.status === 401) { token = ""; sessionStorage.removeItem("cthun_token"); setState(false, "token rejected"); return null; }
+        if (!r.ok) { throw new Error("HTTP " + r.status); }
+        return r.json();
+      })
+      .then(function (d) {
+        if (!d) { return; }
+        if (!d.ok || !Array.isArray(d.lines)) { throw new Error("bad screen payload"); }
+        screenEl.textContent = d.lines.join("\n");
+        statusEl.textContent = d.cwd + " · " + d.procs + " procs · " + d.files + " entries · up " + Math.floor(d.uptime_ms / 1000) + "s";
+        setState(true, "connected");
+      })
+      .catch(function (e) { setState(false, "offline: " + String(e.message || e)); })
+      .then(function () { busy = false; });
+  }
+
+  function waitForTokenInput() {
+    if (!token) { tokenEl.focus(); }
+  }
+
+  authForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    token = tokenEl.value.trim();
+    tokenEl.value = "";
+    if (!token) { return; }
+    sessionStorage.setItem("cthun_token", token);
+    lastEl.textContent = "";
+    refresh();
+  });
+
+  forgetBtn.addEventListener("click", function () {
+    token = "";
+    sessionStorage.removeItem("cthun_token");
+    screenEl.textContent = "";
+    statusEl.textContent = "—";
+    lastEl.textContent = "";
+    setState(false, "token forgotten");
+  });
+
+  termForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if (!token) { lastEl.textContent = "enter the agent token first"; tokenEl.focus(); return; }
+    var line = lineEl.value;
+    lineEl.value = "";
+    lastEl.textContent = "…";
+    fetch("/api/agent", {
+      method: "POST",
+      headers: headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ method: "term.exec", params: { line: line } })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { status: r.status, data: d }; }); })
+      .then(function (res) {
+        var d = res.data || {};
+        if (!d.ok) {
+          lastEl.textContent = (d.error && d.error.message) ? d.error.message : ("error " + res.status);
+        } else {
+          lastEl.textContent = d.output ? String(d.output).slice(0, 2000) : "";
+        }
+        refresh();
+      })
+      .catch(function (e) { lastEl.textContent = "request failed: " + String(e.message || e); setState(false, "offline"); });
+  });
+
+  refresh();
+  if (!token) { waitForTokenInput(); }
+  timer = setInterval(refresh, 1000);
+}());
+</script>
+</body>
+</html>
+"###
