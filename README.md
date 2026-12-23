@@ -116,7 +116,7 @@ residual risks. In short:
   unaudited and cthun does not use it.
 - VFS is in-memory and virtual: `cthun` never reads or writes host files or spawns host commands.
 - Hard limits: 32 KiB request body, 128 VFS entries, 16 KiB/file, 256 KiB total, 64 processes,
-  300 transcript lines, 512-byte commands, 24x80 printable-ASCII screen.
+  300 transcript lines, 512-byte commands, 80x24 printable-ASCII screen.
 - Every control response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `Cache-Control: no-store`; the HTML page adds a strict CSP and `X-Frame-Options: DENY`.
 
