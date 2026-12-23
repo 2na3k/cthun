@@ -76,7 +76,7 @@ All attacks live in `tests/attack.py`; each line below maps to checks in that ha
 
 Deeply nested JSON (400, server alive), oversized Content-Length and chunked bodies (413),
 malformed JSON and wrong field types (400), protected PIDs (403), oversized file content (413),
-terminal control-byte injection and oversized lines (rejected as error output; screen stays 24x80
+terminal control-byte injection and oversized lines (rejected as error output; screen stays 80x24
 printable ASCII), stored XSS payloads (never injected into the HTML shell), security headers on
 200/401/404/405 (nosniff, no-referrer, no-store, no CORS wildcard), 16 concurrent requests, four
 slow partial clients alongside a legitimate request, route normalization bypass attempts, and
